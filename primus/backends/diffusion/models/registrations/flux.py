@@ -360,12 +360,23 @@ def build_flux_model(model_config: dict[str, Any]):
                 high_precision_wgrad_fqns.append(fqn)
             return selected
 
+        # Gathering the fp8 weights instead of their bf16 masters halves FSDP2's
+        # parameter all-gather bytes. Collectives contend with concurrent GEMMs for
+        # CUs, so shrinking them is worth more than the wall-clock time they occupy.
+        fp8_all_gather = os.environ.get("PRIMUS_FLUX_FSDP_FP8_ALL_GATHER", "").lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        if fp8_all_gather:
+            logger.info("FSDP2 float8 all-gather enabled (parameters gathered in fp8)")
+
         dit = convert_to_float8_training(
             dit,
             module_filter_fn=full_wgrad_filter,
             config=Float8LinearConfig(
                 pad_inner_dim=False,
-                enable_fsdp_float8_all_gather=False,
+                enable_fsdp_float8_all_gather=fp8_all_gather,
             ),
         )
         dit = convert_to_float8_training(
@@ -375,7 +386,7 @@ def build_flux_model(model_config: dict[str, Any]):
                 cast_config_input_for_grad_weight=CastConfig(scaling_type=ScalingType.DISABLED),
                 cast_config_grad_output_for_grad_weight=CastConfig(scaling_type=ScalingType.DISABLED),
                 pad_inner_dim=False,
-                enable_fsdp_float8_all_gather=False,
+                enable_fsdp_float8_all_gather=fp8_all_gather,
             ),
         )
         expected_full_count = len(dit.double_blocks) * 6 + len(dit.single_blocks) * 2

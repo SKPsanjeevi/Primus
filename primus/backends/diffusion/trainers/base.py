@@ -442,6 +442,42 @@ class BaseWanTrainer:
     def _save_checkpoint(self):
         """Save checkpoint at save_steps intervals. Override for custom strategies."""
 
+    def _precompute_float8_scales(self) -> None:
+        """Batch the FSDP2 float8 amax reductions into one post-step all-reduce.
+
+        With enable_fsdp_float8_all_gather, TorchAO otherwise reduces amax once per
+        parameter inside the forward all-gather, and each of those reductions is a
+        host-side wait sitting on the forward critical path. At multi-node scale the
+        device is busy with long inter-node all-reduces, those waits return late, the
+        submission queue drains and the GPU starves -- measured at ~31 ms/step of pure
+        idle on 4 nodes. Hoisting them here collapses ~229 synchronizations into one
+        collective that is off the critical path.
+        """
+        fn = getattr(self, "_float8_precompute_fn", None)
+        if fn is None:
+            fn = False
+            if os.environ.get("PRIMUS_FLUX_FSDP_FP8_ALL_GATHER", "").lower() in {
+                "1",
+                "true",
+                "yes",
+            }:
+                try:
+                    from torchao.float8 import precompute_float8_dynamic_scale_for_fsdp
+
+                    fn = precompute_float8_dynamic_scale_for_fsdp
+                    if self.rank == 0:
+                        logger.info("FSDP2 float8: batching amax scales after optimizer.step()")
+                except ImportError:
+                    if self.rank == 0:
+                        logger.warning(
+                            "PRIMUS_FLUX_FSDP_FP8_ALL_GATHER set but TorchAO lacks "
+                            "precompute_float8_dynamic_scale_for_fsdp; per-parameter "
+                            "amax reductions stay on the forward critical path."
+                        )
+            self._float8_precompute_fn = fn
+        if fn:
+            fn(self.model)
+
     def _start_profiler(self) -> None:
         self._profiler = None
         if not self.args.get("profile", False):
@@ -1097,6 +1133,7 @@ class BaseWanTrainer:
                     grad_norm = self._clip_grad_norm()
 
                     self.optimizer.step()
+                    self._precompute_float8_scales()
                     self.lr_scheduler.step()
                     self.optimizer.zero_grad(set_to_none=True)
                     self.global_step += 1
